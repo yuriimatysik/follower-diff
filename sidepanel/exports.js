@@ -46,7 +46,7 @@ export function exportViewCsv({ accountHandle, viewName, items }) {
   const safeUser = normalizeHandle(accountHandle) || 'account';
   const dateStamp = new Date().toISOString().slice(0, 10);
   const csv = buildCsv(items || [], USER_CSV_COLUMNS);
-  triggerFileDownload(`x-tracker-${safeUser}-${viewName}-${dateStamp}.csv`, csv, 'text/csv;charset=utf-8');
+  triggerFileDownload(`follower-diff-${safeUser}-${viewName}-${dateStamp}.csv`, csv, 'text/csv;charset=utf-8');
 }
 
 /**
@@ -86,7 +86,7 @@ export function exportMarkdownAudit(dataset) {
     renamed
   });
 
-  triggerFileDownload(`x-tracker-${safeUser}-report-${dateStamp}.md`, md, 'text/markdown;charset=utf-8');
+  triggerFileDownload(`follower-diff-${safeUser}-report-${dateStamp}.md`, md, 'text/markdown;charset=utf-8');
 }
 
 /**

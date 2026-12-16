@@ -15,7 +15,6 @@
   const MAX_TELEMETRY_BUFFER = 40;
   const recentPayloads = [];
   const recentTelemetry = [];
-  let passiveCaptureScopes = new Set();
 
   const ALLOWED_ORIGINS = new Set([
     location.origin,
@@ -29,15 +28,6 @@
     /^(?:\/i\/api)?\/(?:graphql\/[^/]+\/(Followers|BlueVerifiedFollowers|Following|FollowersYouKnow|UserByScreenName|UserByRestId|UsersByRestIds|Viewer)|1\.1\/((?:followers|friends)\/(?:list|ids)|friends\/following\/list)(?:\.json)?)\/?$/i;
   const GQL_OP_REGEX = /(?:\/i\/api)?\/graphql\/[^/]+\/([A-Za-z0-9_]+)/;
   const REST_OP_REGEX = /(?:\/i\/api)?\/1\.1\/([A-Za-z0-9_./-]+?)(?:\.json)?$/i;
-
-  const CAPTURE_OP_MAP = {
-    TweetDetail: 'thread',
-    SearchTimeline: 'search',
-    Bookmarks: 'bookmarks',
-    HomeTimeline: 'feed',
-    HomeLatestTimeline: 'feed',
-    UserTweets: 'profile'
-  };
 
   function resolveOpInfo(rawUrl) {
     if (!rawUrl || typeof rawUrl !== 'string') return null;
@@ -67,17 +57,6 @@
     const gqlMatch = url.pathname.match(GQL_OP_REGEX);
     if (gqlMatch) {
       const opName = gqlMatch[1];
-      const scope = CAPTURE_OP_MAP[opName];
-      if (scope && passiveCaptureScopes.has(scope)) {
-        return {
-          matched: true,
-          op: opName,
-          category: scope,
-          host: url.host,
-          path: url.pathname,
-          url: url.pathname + url.search
-        };
-      }
       return {
         matched: false,
         op: opName,
@@ -175,18 +154,7 @@
     }
   }
 
-  // Listen for config and handshake from ISOLATED world
-  document.addEventListener('x-tracker:config', (event) => {
-    try {
-      const cfg = typeof event.detail === 'string' ? JSON.parse(event.detail) : event.detail;
-      if (Array.isArray(cfg?.captureScopes)) {
-        passiveCaptureScopes = new Set(cfg.captureScopes);
-      }
-    } catch {
-      // Ignore malformed config
-    }
-  });
-
+  // Listen for handshake from ISOLATED world
   document.addEventListener('x-tracker:handshake', () => {
     for (const envelope of recentPayloads) {
       try {

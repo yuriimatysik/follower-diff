@@ -1,5 +1,5 @@
 /**
- * X Tracker - ISOLATED-World Extraction & Passive Capture Engine
+ * Follower Diff - ISOLATED-World Extraction & Passive Capture Engine
  * Combines passive MAIN-world GraphQL/REST payloads with a virtual-scroll-aware
  * semantic DOM fallback, human-like jittered pacing, rate-limit pause/recovery,
  * incremental checkpoints, and Shadow DOM HUD feedback.
@@ -19,7 +19,6 @@
   ]);
 
   const USERNAME_REGEX = /^[a-zA-Z0-9_]{1,15}$/;
-  const CHECKPOINT_BATCH_SIZE = 250;
   const BASE_SCROLL_DELAY_MS = 380;
   const JITTER_MS = 220;
   const MAX_SCROLL_DELAY_MS = 2200;
@@ -64,7 +63,6 @@
     activeScanId: null,
     activeAccountKey: null,
     listOperations: null,
-    passiveScopes: new Set(),
     gqlUsers: new Map(), // canonicalKey -> user
     gqlProfileCounts: null,
     gqlViewer: null,
@@ -334,37 +332,10 @@
       return;
     }
 
-    // Passive session captures (thread, search, bookmarks, feed, profile)
-    if (envelope.category && envelope.category !== 'core' && state.passiveScopes.has(envelope.category)) {
-      const extracted = parser.extractTimelinePayload(envelope.json);
-      if (extracted.tweets.length > 0 || extracted.users.length > 0) {
-        const items = extracted.tweets.length
-          ? extracted.tweets
-          : extracted.users.map((u) => ({
-              captureId: `user:${u.restId || u.username}:${envelope.category}`,
-              author: u,
-              text: u.bio || '',
-              url: u.profileUrl
-            }));
-        safeSendMessage({
-          action: 'savePassiveCapture',
-          scope: envelope.category,
-          items
-        });
-      }
-    }
   });
 
   function requestMainHandshake() {
     document.dispatchEvent(new CustomEvent('x-tracker:handshake'));
-  }
-
-  function syncMainConfig() {
-    document.dispatchEvent(
-      new CustomEvent('x-tracker:config', {
-        detail: JSON.stringify({ captureScopes: Array.from(state.passiveScopes) })
-      })
-    );
   }
 
   // ================== Scoped DOM Helpers (Fallback & Page Diagnostics) ==================
@@ -866,7 +837,7 @@
       throw new Error(`X rate-limited the ${label} list. Wait before retrying.`);
     }
     if (listRequests.some((request) => request?.responseError)) {
-      throw new Error(`X returned the ${label} response, but X Tracker could not read it. Export a diagnostic report from Captures & Logs.`);
+      throw new Error(`X returned the ${label} response, but Follower Diff could not read it. Export a diagnostic report from Captures & Logs.`);
     }
     throw new Error(`X did not load the ${label} list in time. Open this account’s ${label} list on X while signed in and check whether the accounts appear.`);
   }
@@ -885,13 +856,12 @@
     state.listOperations = config.listOperations || null;
     state.gqlUsers.clear();
     state.gqlPayloadsReceived = 0;
-    state.gqlBottomCursor = config.resumeCursor || null;
+    state.gqlBottomCursor = null;
     state.rateLimitResetAtMs = 0;
 
     const hud = globalThis.__XTrackerHud;
     const collected = new Map(); // canonicalKey -> user
     const handleLookup = new Map(); // normalizedHandle -> canonicalKey
-    let unsentBatch = [];
     let lastProgressSentAt = 0;
 
     const ingestUser = (rawUser) => {
@@ -909,7 +879,6 @@
         const merged = mergeRichUser(prev, rawUser);
         collected.set(key, merged);
         handleLookup.set(handle, key);
-        unsentBatch.push(merged);
         return false; // upgraded existing record
       }
 
@@ -922,34 +891,7 @@
       collected.set(key, merged);
       handleLookup.set(handle, key);
 
-      if (!existed) {
-        unsentBatch.push(merged);
-        return true;
-      }
-      return false;
-    };
-
-    // Seed from resume checkpoint if provided
-    if (Array.isArray(config.resumeUsers)) {
-      for (const u of config.resumeUsers) {
-        ingestUser(u);
-      }
-      unsentBatch = []; // Already saved in checkpoint
-    }
-
-    const flushCheckpoint = async (force = false) => {
-      if (!unsentBatch.length && !force) return;
-      const batch = unsentBatch.splice(0, unsentBatch.length);
-      if (!batch.length) return;
-      await safeSendMessage({
-        action: 'scanCheckpoint',
-        scanId: config.scanId,
-        username: config.username,
-        scanType: config.scanType,
-        users: batch,
-        cursor: state.gqlBottomCursor,
-        totalCount: collected.size
-      });
+      return !existed;
     };
 
     try {
@@ -1043,7 +985,6 @@
         }
       }
 
-      let lastCheckpointAt = Date.now();
       const expected = Number.isFinite(config.expectedCount) && config.expectedCount > 0
         ? config.expectedCount
         : null;
@@ -1066,7 +1007,6 @@
         // Handle HTTP 429 rate-limit pause & auto-recovery
         if (state.rateLimitResetAtMs > Date.now()) {
           const waitRemainingMs = state.rateLimitResetAtMs - Date.now();
-          await flushCheckpoint(true);
           if (waitRemainingMs <= 180_000) {
             while (Date.now() < state.rateLimitResetAtMs && !state.shouldStop) {
               const sec = Math.ceil((state.rateLimitResetAtMs - Date.now()) / 1000);
@@ -1092,7 +1032,7 @@
             }
           } else {
             throw Object.assign(
-              new Error(`Rate limit cooldown until ${new Date(state.rateLimitResetAtMs).toLocaleTimeString()}. Checkpoint saved (${collected.size} users).`),
+              new Error(`Rate limit cooldown until ${new Date(state.rateLimitResetAtMs).toLocaleTimeString()}. Run the scan again later.`),
               { code: 'rate_limit', resetAtMs: state.rateLimitResetAtMs, partialCount: collected.size }
             );
           }
@@ -1146,14 +1086,6 @@
           scrollDelay = Math.max(BASE_SCROLL_DELAY_MS, Math.round(scrollDelay * 0.94));
         }
 
-        if (
-          unsentBatch.length >= CHECKPOINT_BATCH_SIZE ||
-          (unsentBatch.length >= 50 && Date.now() - lastCheckpointAt > 12_000)
-        ) {
-          lastCheckpointAt = Date.now();
-          await flushCheckpoint();
-        }
-
         const expectedCountTarget = expected;
         const pct = expectedCountTarget
           ? Math.min(97, Math.round((afterCount / expectedCountTarget) * 100))
@@ -1205,7 +1137,7 @@
           ) {
             throw new Error(
               `Background tab throttled: only ${afterCount}/${expected} users captured in ${state.gqlPayloadsReceived} pages. ` +
-              `Please use a foreground (dedicated) tab. Checkpoint saved (${afterCount} users).`
+              `Please use a foreground (dedicated) tab.`
             );
           }
           break;
@@ -1234,7 +1166,6 @@
 
       observer.disconnect();
       drainSources();
-      await flushCheckpoint(true);
 
       const finalUsers = Array.from(collected.values());
       const wasManualStop = state.shouldStop;
@@ -1271,7 +1202,6 @@
       });
 
       const hasExpectedCount = Number.isFinite(config.expectedCount) && config.expectedCount >= 0;
-      const isCountMatched = !hasExpectedCount || finalUsers.length >= config.expectedCount;
       const confirmedEmpty = stopReason.startsWith('empty_');
       if (!finalUsers.length && config.expectedCount > 0) {
         const label = config.scanLabel || 'account list';
@@ -1282,7 +1212,9 @@
         throw new Error('X returned no readable accounts and the list could not be verified as empty.');
       }
       const reachedLimit = stopReason === 'max_time' || stopReason === 'max_scrolls';
-      const isPartial = wasManualStop || !isCountMatched || reachedLimit;
+      // Short lists are judged by the diff engine, which needs to know if the end was reached.
+      const isPartial = wasManualStop || reachedLimit;
+      const reachedEnd = confirmedEmpty || ['expected_matched', 'bottom_stalled', 'empty_list_confirmed'].includes(stopReason);
 
       const finalResponse = await safeSendMessage({
         action: 'scanFinalize',
@@ -1293,7 +1225,8 @@
         expectedCount: config.expectedCount,
         expectedSource: config.expectedSource,
         profileCounts: config.profileCounts,
-        partial: isPartial
+        partial: isPartial,
+        reachedEnd
       });
 
       if (finalResponse?.status !== 'ok' || !finalResponse.snapshot) {
@@ -1326,7 +1259,6 @@
         ops: summarizeOps()
       });
       await flushLogs();
-      await flushCheckpoint(true);
       hud?.updateHud({
         tone: 'error',
         status: error.message || 'Scan failed',
@@ -1432,15 +1364,6 @@
           state.stopMode = 'save';
         }
         sendResponse({ ok: true });
-        return false;
-
-      case 'setPassiveCapture':
-        state.passiveScopes = new Set(Array.isArray(message.scopes) ? message.scopes : []);
-        syncMainConfig();
-        if (state.passiveScopes.size > 0) {
-          requestMainHandshake();
-        }
-        sendResponse({ ok: true, scopes: Array.from(state.passiveScopes) });
         return false;
 
       case 'showProfileBadge':

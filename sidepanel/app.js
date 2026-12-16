@@ -1,5 +1,5 @@
 /**
- * X Tracker - Side Panel Application Controller
+ * Follower Diff - Side Panel Application Controller
  * Pure ES module using IndexedDB + reactive chrome.storage.onChanged,
  * zero raw innerHTML interpolation, container-responsive layout,
  * chunked list rendering, and ARIA/keyboard-compliant tabs & popovers.
@@ -11,7 +11,6 @@ import {
   buildDiagnosticReport,
   clearAppLogs,
   deleteAccount,
-  deleteCheckpoint,
   getSettings,
   listAccounts,
   listAppLogs,
@@ -45,7 +44,6 @@ const appState = {
   dataset: null,
   settings: null,
   activeView: 'overview',
-  passiveCaptureActive: false,
   logFilter: 'all',
   viewFilters: {
     followers: { query: '', verified: 'all', sort: 'default' },
@@ -317,7 +315,6 @@ async function refreshAllData() {
 
   renderHeaderAccountState();
   renderLiveScanState(scan[STORAGE_KEYS.scanState] || null);
-  renderCheckpointBanner();
   renderActiveView();
   updateStorageEstimate();
 }
@@ -485,21 +482,6 @@ function renderLiveScanState(live) {
       statusText.textContent = 'Ready';
     }
   }
-}
-
-function renderCheckpointBanner() {
-  const banner = document.getElementById('checkpointBanner');
-  const label = document.getElementById('checkpointLabel');
-  if (!banner || !label) return;
-
-  const latestCp = appState.dataset?.checkpoints?.[0] || null;
-  if (!latestCp || !latestCp.users?.length) {
-    banner.hidden = true;
-    return;
-  }
-
-  label.textContent = `Saved ${latestCp.scanType} checkpoint (${latestCp.users.length.toLocaleString()} users)`;
-  banner.hidden = false;
 }
 
 // ================== View Rendering ==================
@@ -825,29 +807,6 @@ async function renderListView(view, rawItems) {
     });
   }
 
-  if (view === 'unfollowers' && rawItems.length > 0) {
-    const checkReasonsBtn = document.createElement('button');
-    checkReasonsBtn.type = 'button';
-    checkReasonsBtn.className = 'chip-btn';
-    checkReasonsBtn.textContent = 'Check Reasons (Top 10)';
-    checkReasonsBtn.addEventListener('click', async () => {
-      checkReasonsBtn.disabled = true;
-      checkReasonsBtn.textContent = 'Checking…';
-      try {
-        const res = await sendMsg({
-          action: 'checkUnfollowerReasons',
-          accountKey: appState.currentUser,
-          handles: appState.currentDisplayedItems.slice(0, 10)
-        });
-        showToast(`Checked ${res?.checked || 0} profiles for deactivation/suspension.`, 'success');
-        await refreshAllData();
-      } catch (err) {
-        showToast(err?.message || 'Reason check failed.', 'error');
-      }
-    });
-    chips.appendChild(checkReasonsBtn);
-  }
-
   const sortSelect = document.createElement('select');
   sortSelect.className = 'compact-select';
   sortSelect.setAttribute('aria-label', 'Sort order');
@@ -1099,11 +1058,7 @@ function createUserCardElement(user, viewMode) {
   const openBtn = node.querySelector('[data-action="open"]');
   openBtn.addEventListener('click', async () => {
     const url = `https://x.com/${encodeURIComponent(handle)}`;
-    const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
-    if (tab?.id) {
-      await chrome.tabs.update(tab.id, { url });
-      showToast(`Opened @${handle}`, 'info', 1800);
-    }
+    await chrome.tabs.create({ url });
   });
 
   return node;
@@ -1267,36 +1222,6 @@ async function renderDiagnostics(ds) {
   const cards = [runtimeCard];
 
   if (ds) {
-    // Passive Capture Card
-    const capCard = document.createElement('section');
-    capCard.className = 'section-card';
-    const capHeader = document.createElement('div');
-    capHeader.className = 'section-header';
-    capHeader.append(
-      textNode('h2', 'Passive Session Captures', 'section-title'),
-      textNode('span', `${ds.captures.length} saved`, 'section-meta tabular')
-    );
-
-    const capHint = document.createElement('p');
-    capHint.className = 'field-hint';
-    capHint.textContent =
-      'Click Capture in the header while browsing Threads, Search, Bookmarks, or Feeds on X to record matching authors/posts locally.';
-
-    const capList = document.createElement('div');
-    capList.className = 'user-list';
-    for (const item of ds.captures.slice(0, 20)) {
-      const row = document.createElement('div');
-      row.className = 'health-row';
-      const left = document.createElement('span');
-      left.textContent = `[${item.scope}] @${item.author?.username || 'unknown'}: ${(item.text || '').slice(0, 80)}`;
-      const right = document.createElement('span');
-      right.className = 'section-meta tabular';
-      right.textContent = formatRelativeTime(item.capturedAt);
-      row.append(left, right);
-      capList.appendChild(row);
-    }
-    capCard.append(capHeader, capHint, capList);
-
     // Scan History & Probe Diagnostics Card
     const logCard = document.createElement('section');
     logCard.className = 'section-card';
@@ -1329,7 +1254,7 @@ async function renderDiagnostics(ds) {
       logList.appendChild(row);
     }
     logCard.append(logHeader, logList);
-    cards.push(capCard, logCard);
+    cards.push(logCard);
   }
 
   panel.replaceChildren(...cards);
@@ -1371,7 +1296,7 @@ function createEmptyState(title, message) {
 
 // ================== Actions & Settings ==================
 
-async function triggerScan(scanType, resumeScanId = null) {
+async function triggerScan(scanType) {
   if (!appState.currentUser) {
     showToast('Add an X account first.', 'warn');
     await handleAddAccountFlow();
@@ -1383,7 +1308,7 @@ async function triggerScan(scanType, resumeScanId = null) {
   try {
     const res = await sendMsg(syncBoth
       ? { action: 'syncFollowersAndFollowing', username }
-      : { action: 'startScan', username, scanType, scanSource: 'manual', resumeScanId });
+      : { action: 'startScan', username, scanType, scanSource: 'manual' });
     if (res?.status !== 'scanning') throw new Error(res?.message || 'Could not start scan.');
     const label = syncBoth ? 'Followers and Following' : SCAN_SCOPES[scanType]?.label || scanType;
     showToast(`Started ${label} sync for @${username}`, 'info');
@@ -1410,12 +1335,8 @@ async function openSettingsModal() {
   const dlg = document.getElementById('settingsDialog');
   const form = document.getElementById('settingsForm');
   const s = await getSettings();
-  const autoMeta = await sendMsg({ action: 'getAutoScanSettings' }).catch(() => ({}));
 
   document.getElementById('settingTheme').value = s.theme || 'system';
-  document.getElementById('settingScanTabMode').value = s.scanTabMode || 'dedicated';
-  document.getElementById('settingAutoScanEnabled').checked = Boolean(s.autoScanEnabled);
-  document.getElementById('settingAutoScanInterval').value = String(s.autoScanIntervalMinutes || 120);
   document.getElementById('settingNotifications').checked = Boolean(s.notificationsEnabled);
   document.getElementById('settingInPageBadge').checked = Boolean(s.inPageBadgeEnabled);
   document.getElementById('filterVerifiedMode').value = s.preSaveFilters?.verifiedMode || 'all';
@@ -1423,22 +1344,9 @@ async function openSettingsModal() {
   document.getElementById('filterMinFollowers').value = String(s.preSaveFilters?.minFollowers || 0);
   document.getElementById('filterBioKeywords').value = (s.preSaveFilters?.excludeBioKeywords || []).join(', ');
 
-  const metaEl = document.getElementById('settingsAutoScanMeta');
-  if (metaEl) {
-    if (!s.autoScanEnabled) metaEl.textContent = 'Auto-scan is off';
-    else if (autoMeta?.autoScanCooldownUntil > Date.now()) {
-      metaEl.textContent = `Cooldown until ${formatDateTime(autoMeta.autoScanCooldownUntil)}`;
-    } else if (autoMeta?.autoScanNextRunAt) {
-      metaEl.textContent = `Next check ${formatDateTime(autoMeta.autoScanNextRunAt)}`;
-    } else {
-      metaEl.textContent = 'Auto-scan scheduled';
-    }
-  }
-
   const onSubmit = async () => {
     const nextSettings = {
       theme: document.getElementById('settingTheme').value,
-      scanTabMode: document.getElementById('settingScanTabMode').value,
       notificationsEnabled: document.getElementById('settingNotifications').checked,
       inPageBadgeEnabled: document.getElementById('settingInPageBadge').checked,
       preSaveFilters: {
@@ -1454,14 +1362,6 @@ async function openSettingsModal() {
     };
 
     await saveSettings(nextSettings);
-    await sendMsg({
-      action: 'setAutoScanSettings',
-      settings: {
-        autoScanEnabled: document.getElementById('settingAutoScanEnabled').checked,
-        autoScanIntervalMinutes: Number(document.getElementById('settingAutoScanInterval').value) || 120
-      }
-    });
-
     applyTheme(nextSettings.theme);
     appState.settings = await getSettings();
     showToast('Settings saved', 'success');
@@ -1524,34 +1424,7 @@ function setupEventHandlers() {
     showToast('Scan state reset.', 'info');
   });
 
-  document.getElementById('resumeCheckpointBtn')?.addEventListener('click', async () => {
-    const cp = appState.dataset?.checkpoints?.[0];
-    if (cp) await triggerScan(cp.scanType, cp.scanId);
-  });
-
-  document.getElementById('discardCheckpointBtn')?.addEventListener('click', async () => {
-    const cp = appState.dataset?.checkpoints?.[0];
-    if (cp) {
-      await deleteCheckpoint(cp.scanId);
-      await refreshAllData();
-      showToast('Checkpoint discarded.', 'info');
-    }
-  });
-
   document.getElementById('openSettingsBtn')?.addEventListener('click', openSettingsModal);
-
-  document.getElementById('runAutoScanNowBtn')?.addEventListener('click', async () => {
-    const res = await sendMsg({ action: 'runAutoScanNow' });
-    if (res?.status === 'probe_only') {
-      showToast('Profile follower count unchanged — full scroll skipped.', 'info');
-      await refreshAllData();
-    } else if (res?.status === 'scanning') {
-      document.getElementById('settingsDialog')?.close('');
-      showToast('Scheduled follower scan started.', 'success');
-    } else {
-      showToast(res?.message || `Auto check: ${res?.reason || res?.status}`, 'warn');
-    }
-  });
 
   document.getElementById('themeToggleBtn')?.addEventListener('click', async () => {
     const order = ['system', 'dark', 'light'];
@@ -1560,23 +1433,6 @@ function setupEventHandlers() {
     appState.settings = await saveSettings({ theme: next });
     applyTheme(next);
     showToast(`Theme: ${next}`, 'info', 1600);
-  });
-
-  document.getElementById('passiveCaptureBtn')?.addEventListener('click', async (e) => {
-    const btn = e.currentTarget;
-    const nextActive = !appState.passiveCaptureActive;
-    const scopes = nextActive ? ['profile', 'thread', 'search', 'bookmarks', 'feed'] : [];
-    const res = await sendMsg({ action: 'togglePassiveCapture', scopes });
-    if (res?.status === 'ok') {
-      appState.passiveCaptureActive = nextActive;
-      btn.setAttribute('aria-pressed', String(nextActive));
-      showToast(
-        nextActive ? 'Passive capture enabled on active X tab.' : 'Passive capture stopped.',
-        nextActive ? 'success' : 'info'
-      );
-    } else {
-      showToast(res?.message || 'Open an x.com tab first.', 'warn');
-    }
   });
 
   // KPI cards jump cleanly to matching views (including Followers!)

@@ -223,7 +223,7 @@ export function buildMarkdownReport({
   renamed = []
 }) {
   const lines = [
-    `# X Tracker Audit Report — @${normalizeHandle(accountHandle)}`,
+    `# Follower Diff Audit Report — @${normalizeHandle(accountHandle)}`,
     '',
     `Generated: ${new Date(generatedAt).toISOString()}`,
     '',

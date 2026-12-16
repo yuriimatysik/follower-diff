@@ -1,12 +1,11 @@
 {
   "manifest_version": 3,
   "minimum_chrome_version": "116",
-  "name": "X Tracker - Unfollow Monitor",
-  "version": "3.0.0",
-  "description": "Monitor X followers, unfollowers, handle renames, and relationship history locally inside your browser session.",
+  "name": "Follower Diff",
+  "version": "1.0.0",
+  "description": "Snapshot your X followers and see who followed or unfollowed you. Data stays in your browser.",
   "permissions": [
     "storage",
-    "tabs",
     "scripting",
     "notifications",
     "alarms",
@@ -22,7 +21,7 @@
       "48": "icons/icon48.png",
       "128": "icons/icon128.png"
     },
-    "default_title": "X Tracker - Unfollow Monitor"
+    "default_title": "Follower Diff"
   },
   "side_panel": {
     "default_path": "sidepanel.html"
@@ -50,6 +49,6 @@
     "128": "icons/icon128.png"
   },
   "content_security_policy": {
-    "extension_pages": "script-src 'self'; object-src 'self'"
+    "extension_pages": "script-src 'self'; object-src 'self'; img-src 'self' data: https://pbs.twimg.com https://abs.twimg.com"
   }
 }

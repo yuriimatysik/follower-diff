@@ -1,15 +1,11 @@
 /**
- * X Tracker - MV3 Service Worker (ES Module)
+ * Follower Diff - MV3 Service Worker (ES Module)
  * Orchestrates scans using chrome.storage.session locks, alarms, tab lifecycle guards,
  * background scan tabs, IndexedDB persistence, and opt-in notifications.
  */
 
 import {
   APP_VERSION,
-  AUTO_SCAN_ALARM,
-  AUTO_SCAN_FORCED_SYNC_MS,
-  AUTO_SCAN_RATE_LIMIT_COOLDOWN_MS,
-  DEFAULT_AUTO_SCAN_INTERVAL_MINUTES,
   SCAN_SCOPES,
   SCAN_WATCHDOG_ALARM,
   SCAN_WATCHDOG_STALE_MS,
@@ -22,18 +18,13 @@ import {
   appendDiagnosticSnapshot,
   clearAppLogs,
   commitScanResult,
-  deleteCheckpoint,
   getAccount,
-  getLatestCheckpoint,
   getSettings,
   listAccounts,
   migrateLegacyStorageIfNeeded,
-  savePassiveCaptures,
   saveSettings,
   touchDbMutation,
-  updateUnfollowerReason,
-  upsertAccount,
-  upsertCheckpoint
+  upsertAccount
 } from './shared/db.js';
 import { makeScanId, normalizeHandle } from './shared/utils.js';
 
@@ -131,7 +122,6 @@ async function ensureSidePanelBehavior() {
 chrome.runtime.onInstalled.addListener(async (details) => {
   await ensureSidePanelBehavior();
   await migrateLegacyStorageIfNeeded();
-  await ensureAutoScanAlarm();
   swLog('info', 'sw.installed', `Extension ready (${details?.reason || 'install'})`, { version: APP_VERSION });
 });
 
@@ -141,14 +131,11 @@ chrome.runtime.onStartup.addListener(async () => {
   await setSessionScan(null);
   await publishLiveState({ status: 'idle', phase: 'idle', progress: 0 });
   await chrome.alarms.clear(SCAN_WATCHDOG_ALARM);
-  await ensureAutoScanAlarm();
   swLog('info', 'sw.startup', 'Browser startup initialized SW state', { version: APP_VERSION });
 });
 
 chrome.alarms.onAlarm.addListener(async (alarm) => {
-  if (alarm.name === AUTO_SCAN_ALARM) {
-    await runAutoScanCycle(false);
-  } else if (alarm.name === SCAN_WATCHDOG_ALARM) {
+  if (alarm.name === SCAN_WATCHDOG_ALARM) {
     await checkScanWatchdog();
   }
 });
@@ -166,18 +153,19 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   await publishLiveState({
     status: 'error',
     phase: 'interrupted',
-    error: 'Scan tab was closed before completion. Partial progress was checkpointed.'
+    error: 'Scan tab was closed before completion. Run the scan again.'
   });
 });
 
 chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
-  if (changeInfo.status !== 'complete' || !tab?.url) return;
+  if (changeInfo.status !== 'complete') return;
 
   const active = await getSessionScan();
   if (active && active.tabId === tabId && active.state === 'scanning') {
-    const isX = tab.url.startsWith('https://x.com/') || tab.url.startsWith('https://twitter.com/');
+    // Without the "tabs" permission, a page outside X has no url here.
+    const isX = Boolean(tab?.url?.startsWith('https://x.com/') || tab?.url?.startsWith('https://twitter.com/'));
     if (!isX) {
-      swLog('warn', 'scan.nav_away', 'Scan tab navigated away from X', { url: tab.url }, {
+      swLog('warn', 'scan.nav_away', 'Scan tab navigated away from X', { url: tab?.url || null }, {
         scanId: active.scanId,
         accountKey: active.username
       });
@@ -186,7 +174,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
       await publishLiveState({
         status: 'error',
         phase: 'interrupted',
-        error: 'Scan tab navigated away from X. Partial progress was checkpointed.'
+        error: 'Scan tab navigated away from X. Run the scan again.'
       });
       return;
     }
@@ -194,7 +182,7 @@ chrome.tabs.onUpdated.addListener(async (tabId, changeInfo, tab) => {
 
   // Optional in-page profile status pill when user browses X profiles
   const settings = await getSettings();
-  if (settings.inPageBadgeEnabled && !active) {
+  if (settings.inPageBadgeEnabled && !active && tab?.url) {
     maybeShowProfileBadge(tabId, tab.url).catch(() => {});
   }
 });
@@ -234,15 +222,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       case 'detectActiveXAccount':
         return await detectActiveXAccount();
 
-      case 'checkUnfollowerReasons':
-        return await checkUnfollowerReasons(request.accountKey, request.handles || []);
-
-      case 'togglePassiveCapture':
-        return await togglePassiveCapture(request.scopes || []);
-
-      case 'scanCheckpoint':
-        return await handleScanCheckpoint(request);
-
       case 'scanProgress':
         return await handleScanProgress(request);
 
@@ -255,9 +234,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       case 'scanError':
         return await handleScanError(request);
 
-      case 'savePassiveCapture':
-        return await handleSavePassiveCapture(request);
-
       case 'appendAppLogs':
         return { status: 'ok', saved: await appendAppLogs(request.entries || []) };
 
@@ -268,7 +244,6 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
       case 'getRuntimeDiagnostics': {
         const localData = await chrome.storage.local.get([
           STORAGE_KEYS.scanState,
-          STORAGE_KEYS.autoScanMeta,
           STORAGE_KEYS.lastDbMutationAt,
           STORAGE_KEYS.lastLogMutationAt
         ]);
@@ -278,21 +253,11 @@ chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
             appVersion: APP_VERSION,
             activeScanSession: await getSessionScan(),
             scanLiveState: localData[STORAGE_KEYS.scanState] || null,
-            autoScanMeta: localData[STORAGE_KEYS.autoScanMeta] || null,
             lastDbMutationAt: localData[STORAGE_KEYS.lastDbMutationAt] || null,
             lastLogMutationAt: localData[STORAGE_KEYS.lastLogMutationAt] || null
           }
         };
       }
-
-      case 'getAutoScanSettings':
-        return await getAutoScanStatus();
-
-      case 'setAutoScanSettings':
-        return await updateAutoScanSettings(request.settings || {});
-
-      case 'runAutoScanNow':
-        return await runAutoScanCycle(true);
 
       case 'updateSettings':
         return { status: 'ok', settings: await saveSettings(request.settings || {}) };
@@ -528,11 +493,23 @@ async function openScanList(tabId, listUrl) {
   await navigateTabAndWait(tabId, listUrl, SCAN_PAGE_TIMEOUT_MS);
 }
 
-async function startScan({
+let scanStarting = false;
+
+// The session check and the session write are not atomic, so lock the whole start.
+async function startScan(options) {
+  if (scanStarting) return { status: 'error', message: 'A scan is already running.' };
+  scanStarting = true;
+  try {
+    return await startScanUnlocked(options);
+  } finally {
+    scanStarting = false;
+  }
+}
+
+async function startScanUnlocked({
   username,
   scanType = 'followers',
   scanSource = 'manual',
-  resumeScanId = null,
   preloadedProfileCounts = null,
   batchStep = null
 }) {
@@ -550,17 +527,10 @@ async function startScan({
   }
 
   const settings = await getSettings();
-  const scanId = resumeScanId || makeScanId(scope.id);
-  let resumeCheckpoint = null;
-  if (resumeScanId) {
-    resumeCheckpoint = await getLatestCheckpoint(cleanUser, scope.id);
-  }
+  const scanId = makeScanId(scope.id);
 
-  // Always use 'dedicated' (active foreground tab) for manual scans:
-  // background tabs are severely throttled by Chrome (rAF paused, IntersectionObserver frozen,
-  // scroll events suppressed), which prevents X's infinite-scroll pagination from triggering
-  // subsequent GraphQL requests — resulting in only the first page (~50 users) being captured.
-  const tabPlacement = scanSource === 'auto' ? 'background' : 'dedicated';
+  // A foreground tab: Chrome throttles background tabs and X stops loading the list.
+  const tabPlacement = 'dedicated';
   const origin = await resolveXOrigin();
   const profileUrl = `${origin}/${encodeURIComponent(cleanUser)}`;
   const listUrl = `${origin}/${encodeURIComponent(cleanUser)}/${scope.path}`;
@@ -568,8 +538,7 @@ async function startScan({
   swLog('info', 'scan.start', `Starting ${scope.id} scan (${tabPlacement})`, {
     scanSource,
     tabPlacement,
-    origin,
-    resuming: Boolean(resumeCheckpoint)
+    origin
   }, { scanId, accountKey: cleanUser });
 
   await setSessionScan({
@@ -594,7 +563,7 @@ async function startScan({
     batchStep,
     phase: 'profile',
     progress: 3,
-    count: resumeCheckpoint?.users?.length || 0,
+    count: 0,
     expected: null,
     error: null,
     message: null
@@ -646,7 +615,7 @@ async function startScan({
       scanType: scope.id,
       phase: 'loading',
       progress: 7,
-      count: resumeCheckpoint?.users?.length || 0,
+      count: 0,
       expected: Number.isFinite(expectedCount) ? expectedCount : null
     });
 
@@ -680,9 +649,7 @@ async function startScan({
       listOperations: scope.opNames,
       expectedCount: Number.isFinite(expectedCount) ? expectedCount : null,
       expectedSource: profileCounts?.source || 'profile',
-      profileCounts,
-      resumeUsers: resumeCheckpoint?.users || null,
-      resumeCursor: resumeCheckpoint?.cursor || null
+      profileCounts
     };
 
     // Require an immediate start ack so failed delivery never leaves UI stuck at 7%
@@ -770,51 +737,18 @@ async function checkScanWatchdog() {
 
   const stale = Date.now() - (active.lastHeartbeatAt || active.startedAt) > SCAN_WATCHDOG_STALE_MS;
   if (!tabAlive || stale) {
-    await setSessionScan(null);
-    await chrome.alarms.clear(SCAN_WATCHDOG_ALARM);
+    await releaseScanResources(active);
     await publishLiveState({
       status: 'error',
       phase: 'interrupted',
       error: tabAlive
-        ? 'Scan stalled without heartbeat. Resume from your saved checkpoint.'
-        : 'Scan tab closed unexpectedly. Resume from your saved checkpoint.'
+        ? 'Scan stalled without heartbeat. Run the scan again.'
+        : 'Scan tab closed unexpectedly. Run the scan again.'
     });
   }
 }
 
 // ================== Scan Progress, Checkpoint, Finalize ==================
-
-async function handleScanCheckpoint(request) {
-  const active = await getSessionScan();
-  if (active) {
-    await setSessionScan({ ...active, lastHeartbeatAt: Date.now() });
-  }
-
-  const cleanUser = normalizeHandle(request.username);
-  const existing = await getLatestCheckpoint(cleanUser, request.scanType);
-  const mergedMap = new Map();
-
-  for (const u of existing?.users || []) {
-    const k = u.restId || normalizeHandle(u.username);
-    if (k) mergedMap.set(k, u);
-  }
-  for (const u of request.users || []) {
-    const k = u.restId || normalizeHandle(u.username);
-    if (k) mergedMap.set(k, u);
-  }
-
-  await upsertCheckpoint({
-    scanId: request.scanId,
-    accountKey: cleanUser,
-    scanType: request.scanType,
-    startedAt: existing?.startedAt || Date.now(),
-    updatedAt: Date.now(),
-    cursor: request.cursor || existing?.cursor || null,
-    users: Array.from(mergedMap.values())
-  });
-
-  return { status: 'ok', saved: mergedMap.size };
-}
 
 async function handleScanProgress(request) {
   const active = await getSessionScan();
@@ -859,27 +793,15 @@ async function handleScanFinalize(request) {
       expectedSource: request.expectedSource || 'profile',
       scanSource: active?.source || 'manual',
       partial: Boolean(request.partial),
+      reachedEnd: Boolean(request.reachedEnd),
       profileCounts: request.profileCounts || null,
       scanId: request.scanId
     });
 
-    const now = Date.now();
     const isComplete = Boolean(diffOut.snapshot.isComplete);
     snapshot = diffOut.snapshot;
     startFollowing = active.batchStep === 1 && request.scanType === 'followers' &&
       isComplete && !request.partial;
-    if (active?.source === 'auto' && isComplete) {
-      const meta = (await chrome.storage.local.get([STORAGE_KEYS.autoScanMeta]))[STORAGE_KEYS.autoScanMeta] || {};
-      await chrome.storage.local.set({
-        [STORAGE_KEYS.autoScanMeta]: {
-          ...meta,
-          lastRunAt: now,
-          lastSuccessAt: now,
-          lastError: null
-        }
-      });
-    }
-
     if (!startFollowing) {
       const label = SCAN_SCOPES[request.scanType]?.label || 'Scan';
       let message = `${label} saved for @${cleanUser} (${snapshot.count.toLocaleString()} accounts).`;
@@ -941,7 +863,6 @@ async function handleScanCancelled(request) {
     scanId: request.scanId,
     accountKey: active?.username || null
   });
-  await deleteCheckpoint(request.scanId);
   await releaseScanResources(active);
   await publishLiveState({ status: 'idle', phase: 'idle', progress: 0 });
   return { status: 'ok' };
@@ -953,8 +874,6 @@ async function handleScanError(request) {
     return { status: 'ignored' };
   }
   const cleanUser = normalizeHandle(request.username || active?.username);
-  const now = Date.now();
-
   swLog('error', 'scan.error', request.error || 'Scan failed', {
     code: request.code || null,
     partialCount: request.partialCount ?? null,
@@ -969,20 +888,6 @@ async function handleScanError(request) {
     status: 'failed',
     reason: request.error || 'Scan error'
   });
-
-  if (active?.source === 'auto' || request.code === 'rate_limit') {
-    const meta = (await chrome.storage.local.get([STORAGE_KEYS.autoScanMeta]))[STORAGE_KEYS.autoScanMeta] || {};
-    const cooldownUntil = request.resetAtMs || (request.code === 'rate_limit' ? now + AUTO_SCAN_RATE_LIMIT_COOLDOWN_MS : meta.cooldownUntil);
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.autoScanMeta]: {
-        ...meta,
-        lastRunAt: now,
-        lastError: request.error,
-        cooldownUntil: cooldownUntil || null
-      }
-    });
-    await ensureAutoScanAlarm();
-  }
 
   await publishLiveState({
     status: 'error',
@@ -1014,169 +919,15 @@ async function maybeNotifyScanResult(username, diffOut) {
   if (gained > 0) parts.push(`${gained} new follower${gained === 1 ? '' : 's'}`);
   if (renamed > 0) parts.push(`${renamed} handle rename${renamed === 1 ? '' : 's'}`);
 
-  await chrome.notifications.create(`x-tracker-${Date.now()}`, {
+  await chrome.notifications.create(`follower-diff-${Date.now()}`, {
     type: 'basic',
     iconUrl: chrome.runtime.getURL('icons/icon128.png'),
-    title: `X Tracker · @${username}`,
+    title: `Follower Diff · @${username}`,
     message: `Detected ${parts.join(', ')}.`
   }).catch(() => {});
 }
 
-// ================== Auto-Scan Alarm Engine ==================
-
-async function getAutoScanStatus() {
-  const settings = await getSettings();
-  const data = await chrome.storage.local.get([STORAGE_KEYS.autoScanMeta]);
-  const meta = data[STORAGE_KEYS.autoScanMeta] || {};
-  return {
-    autoScanEnabled: Boolean(settings.autoScanEnabled),
-    autoScanIntervalMinutes: settings.autoScanIntervalMinutes || DEFAULT_AUTO_SCAN_INTERVAL_MINUTES,
-    autoScanNextRunAt: meta.nextRunAt || null,
-    autoScanCooldownUntil: meta.cooldownUntil || null,
-    autoScanLastRunAt: meta.lastRunAt || null,
-    autoScanLastSuccessAt: meta.lastSuccessAt || null,
-    autoScanLastProfileFollowerCount: meta.lastProfileFollowerCount ?? null,
-    autoScanLastError: meta.lastError || null
-  };
-}
-
-async function updateAutoScanSettings(patch) {
-  const interval = Math.min(24 * 60, Math.max(60, Number(patch.autoScanIntervalMinutes) || DEFAULT_AUTO_SCAN_INTERVAL_MINUTES));
-  await saveSettings({
-    autoScanEnabled: Boolean(patch.autoScanEnabled),
-    autoScanIntervalMinutes: interval
-  });
-  await ensureAutoScanAlarm();
-  return { status: 'ok', ...(await getAutoScanStatus()) };
-}
-
-async function ensureAutoScanAlarm() {
-  const settings = await getSettings();
-  await chrome.alarms.clear(AUTO_SCAN_ALARM);
-
-  const meta = (await chrome.storage.local.get([STORAGE_KEYS.autoScanMeta]))[STORAGE_KEYS.autoScanMeta] || {};
-
-  if (!settings.autoScanEnabled) {
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.autoScanMeta]: { ...meta, nextRunAt: null }
-    });
-    return;
-  }
-
-  const intervalMinutes = Math.max(60, Number(settings.autoScanIntervalMinutes) || DEFAULT_AUTO_SCAN_INTERVAL_MINUTES);
-  const now = Date.now();
-  const cooldownUntil = Number(meta.cooldownUntil) || 0;
-  const delayMinutes = cooldownUntil > now
-    ? Math.max(1, Math.ceil((cooldownUntil - now) / 60_000))
-    : intervalMinutes;
-
-  await chrome.alarms.create(AUTO_SCAN_ALARM, {
-    delayInMinutes: delayMinutes,
-    periodInMinutes: intervalMinutes
-  });
-
-  await chrome.storage.local.set({
-    [STORAGE_KEYS.autoScanMeta]: {
-      ...meta,
-      nextRunAt: now + delayMinutes * 60_000
-    }
-  });
-}
-
-async function runAutoScanCycle(forceRun = false) {
-  const settings = await getSettings();
-  if (!forceRun && !settings.autoScanEnabled) {
-    return { status: 'skipped', reason: 'disabled' };
-  }
-
-  const active = await getSessionScan();
-  if (active) {
-    return { status: 'skipped', reason: 'scan_in_progress' };
-  }
-
-  const meta = (await chrome.storage.local.get([STORAGE_KEYS.autoScanMeta, STORAGE_KEYS.currentUser]))[STORAGE_KEYS.autoScanMeta] || {};
-  const now = Date.now();
-  if (!forceRun && meta.cooldownUntil && meta.cooldownUntil > now) {
-    await ensureAutoScanAlarm();
-    return { status: 'skipped', reason: 'cooldown' };
-  }
-
-  const accounts = await listAccounts();
-  const curData = await chrome.storage.local.get([STORAGE_KEYS.currentUser]);
-  const username = normalizeHandle(curData[STORAGE_KEYS.currentUser]) || accounts[0]?.accountKey;
-  if (!username) {
-    return { status: 'skipped', reason: 'no_user' };
-  }
-
-  const account = await getAccount(username);
-  const lastFollowersExpected = account?.lastFollowersExpected ?? account?.lastFollowersCount ?? null;
-
-  // Lightweight background tab probe before deciding whether full scroll is required
-  const origin = await resolveXOrigin();
-  const profileUrl = `${origin}/${encodeURIComponent(username)}`;
-  let tabInfo = null;
-  try {
-    tabInfo = await acquireScanTab(profileUrl, true);
-    const profileCounts = await probeProfile(tabInfo.tabId, username);
-
-    const probeCount = profileCounts?.followers ?? null;
-    await appendDiagnosticSnapshot(username, {
-      type: 'followers_probe',
-      source: 'auto',
-      count: probeCount,
-      expected: probeCount,
-      status: 'complete',
-      timestamp: now
-    });
-
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.autoScanMeta]: {
-        ...meta,
-        lastRunAt: now,
-        lastCountProbeAt: now,
-        lastProfileFollowerCount: probeCount,
-        lastError: null
-      }
-    });
-
-    const forceSyncDue = !meta.lastSuccessAt || now - meta.lastSuccessAt >= AUTO_SCAN_FORCED_SYNC_MS;
-    const countChanged =
-      !Number.isFinite(probeCount) ||
-      !Number.isFinite(lastFollowersExpected) ||
-      probeCount !== lastFollowersExpected;
-
-    if (!forceRun && !forceSyncDue && !countChanged) {
-      await releaseDedicatedTab(tabInfo);
-      await ensureAutoScanAlarm();
-      return { status: 'probe_only', count: probeCount };
-    }
-
-    // Release probe tab cleanly so startScan manages its scan lifecycle in one clean tab
-    await releaseDedicatedTab(tabInfo);
-
-    const result = await startScan({
-      username,
-      scanType: 'followers',
-      scanSource: 'auto',
-      preloadedProfileCounts: profileCounts
-    });
-    await ensureAutoScanAlarm();
-    return result;
-  } catch (error) {
-    await releaseDedicatedTab(tabInfo);
-    await chrome.storage.local.set({
-      [STORAGE_KEYS.autoScanMeta]: {
-        ...meta,
-        lastRunAt: now,
-        lastError: error?.message || 'Auto check failed'
-      }
-    });
-    await ensureAutoScanAlarm();
-    return { status: 'error', message: error?.message || 'Auto check failed' };
-  }
-}
-
-// ================== Active Account Detection, Reason Probe & Passive Captures ==================
+// ================== Active Account Detection ==================
 
 async function detectActiveXAccount() {
   const tabs = await chrome.tabs.query({ url: ['*://x.com/*', '*://twitter.com/*'] });
@@ -1248,73 +999,6 @@ async function detectActiveXAccount() {
       await chrome.tabs.remove(temporaryTabId).catch(() => {});
     }
   }
-}
-
-/**
- * Check up to 10 unfollowers in a gentle background tab to classify active unfollow vs suspended vs deactivated.
- */
-async function checkUnfollowerReasons(accountKey, targets = []) {
-  const cleanAccount = normalizeHandle(accountKey);
-  if (!cleanAccount || !targets.length) {
-    return { status: 'ok', checked: 0 };
-  }
-
-  const batch = targets.slice(0, 10);
-  const origin = await resolveXOrigin();
-  let tabInfo = null;
-  let checked = 0;
-
-  try {
-    tabInfo = await acquireScanTab(`${origin}/home`, true);
-    for (const item of batch) {
-      const handle = normalizeHandle(item.username);
-      if (!handle) continue;
-      await navigateTabAndWait(tabInfo.tabId, `${origin}/${encodeURIComponent(handle)}`, SCAN_PAGE_TIMEOUT_MS);
-      await ensureContentScripts(tabInfo.tabId);
-      await sleep(1100);
-      const res = await chrome.tabs.sendMessage(tabInfo.tabId, {
-        action: 'probeProfileDom',
-        username: handle
-      }).catch(() => null);
-
-      let reason = 'unfollowed';
-      const errText = String(res?.error || '').toLowerCase();
-      if (errText.includes('suspended')) {
-        reason = 'suspended';
-      } else if (errText.includes('does not exist') || errText.includes('unavailable')) {
-        reason = 'deactivated';
-      }
-
-      await updateUnfollowerReason(cleanAccount, item.id, reason, res?.username ? res : null);
-      checked++;
-      await sleep(900 + Math.round(Math.random() * 800));
-    }
-    return { status: 'ok', checked };
-  } finally {
-    await releaseDedicatedTab(tabInfo);
-  }
-}
-
-async function togglePassiveCapture(scopes = []) {
-  const [activeTab] = await chrome.tabs.query({ active: true, currentWindow: true });
-  if (!activeTab?.id || !activeTab.url?.match(/^https:\/\/(?:x|twitter)\.com\//)) {
-    return { status: 'error', message: 'Open an x.com tab first to capture the current session.' };
-  }
-  await ensureContentScripts(activeTab.id);
-  await chrome.storage.session.set({ [SESSION_KEYS.passiveCapture]: scopes });
-  const res = await chrome.tabs.sendMessage(activeTab.id, {
-    action: 'setPassiveCapture',
-    scopes
-  });
-  return { status: 'ok', scopes: res?.scopes || scopes };
-}
-
-async function handleSavePassiveCapture(request) {
-  const curData = await chrome.storage.local.get([STORAGE_KEYS.currentUser]);
-  const accounts = await listAccounts();
-  const accountKey = normalizeHandle(curData[STORAGE_KEYS.currentUser]) || accounts[0]?.accountKey || 'default';
-  const result = await savePassiveCaptures(accountKey, request.scope || 'feed', request.items || []);
-  return { status: 'ok', ...result };
 }
 
 async function maybeShowProfileBadge(tabId, url) {

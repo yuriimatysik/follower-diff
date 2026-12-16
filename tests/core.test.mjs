@@ -125,7 +125,7 @@ test('buildMarkdownReport renders summary and unfollower table', () => {
     summary: { followersCount: 10, followingCount: 5, coverage: 1 },
     unfollowers: [{ username: 'bob', name: 'Bob', verified: true, unfollowReason: 'suspended', unfollowedAt: 1700000000000 }]
   });
-  assert.match(md, /# X Tracker Audit Report — @alice/);
+  assert.match(md, /# Follower Diff Audit Report — @alice/);
   assert.match(md, /\| @bob \| Bob \| Yes \| suspended/);
 });
 
@@ -384,11 +384,6 @@ test('shared/db exports getSettings, saveSettings, and createEmptyAccountRecord 
 });
 
 
-
-test('scanTabMode defaults to unthrottled dedicated active tab', async () => {
-  const { DEFAULT_SETTINGS } = await import('../shared/constants.js');
-  assert.equal(DEFAULT_SETTINGS.scanTabMode, 'dedicated');
-});
 
 test('service worker preserves scan errors and starts Following only after Followers completes', async () => {
   const sessionStore = new Map();
@@ -1199,4 +1194,20 @@ test('scan is only deemed complete and worthy of updating current stats when ini
   assert.equal(completeScan.snapshot.status, 'complete', 'status must be complete');
   assert.equal(completeScan.account.followerIds.length, 10, 'baseline updated');
   assert.equal(completeScan.account.lastFollowersCount, 10, 'statistic updated');
+});
+
+test('a scan that reached the end tolerates a small shortfall and still reports unfollowers', () => {
+  const users = (n) => Array.from({ length: n }, (_, i) => ({ restId: String(i + 1), username: `u${i + 1}` }));
+  const account = { accountKey: 'me', followerIds: users(100).map((u) => u.restId), lastFollowersCheck: 1 };
+  const run = (count, expectedCount, reachedEnd) =>
+    computeScanDiff({ account, incomingUsers: users(count), expectedCount, reachedEnd, scanId: 's' });
+
+  assert.equal(run(97, 98, true).snapshot.delta.lost.length, 3);
+  assert.equal(run(97, 98, false).snapshot.isComplete, false);
+  assert.equal(run(80, 98, true).snapshot.isComplete, false);
+  // No profile counter: a big drop is never trusted.
+  assert.equal(run(60, null, true).snapshot.isComplete, false);
+  assert.equal(run(60, null, true).snapshot.delta.lost.length, 0);
+  assert.equal(run(98, null, true).snapshot.delta.lost.length, 2);
+  assert.equal(run(0, null, true).account.followerIds.length, 100);
 });

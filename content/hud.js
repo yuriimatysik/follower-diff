@@ -217,7 +217,7 @@
   let hudRefs = null;
   let removeTimer = null;
 
-  function mountHud({ title = 'X Tracker', source = 'GraphQL + DOM', onPauseToggle, onStop } = {}) {
+  function mountHud({ title = 'Follower Diff', source = 'GraphQL + DOM', onPauseToggle, onStop } = {}) {
     clearTimeout(removeTimer);
     removeHudImmediate();
 
@@ -337,7 +337,7 @@
 
     const closeBtn = document.createElement('button');
     closeBtn.type = 'button';
-    closeBtn.setAttribute('aria-label', 'Dismiss X Tracker badge');
+    closeBtn.setAttribute('aria-label', 'Dismiss Follower Diff badge');
     closeBtn.textContent = '×';
     closeBtn.addEventListener('click', removeProfilePill);
 

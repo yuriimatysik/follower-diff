@@ -120,69 +120,63 @@ export function reconcileUserProfile(existing, incoming, now = Date.now()) {
 }
 
 /**
- * Evaluate scan quality and validity without rejecting small fast scans or ghost-adjusted counts.
- * @param {{ currentCount: number, expectedCount: number|null, previousCount: number, partial?: boolean }} params
+ * How many accounts a scan that reached the end of the list may miss.
+ * X profile counters often include accounts that the list does not return.
+ */
+export function shortfallAllowance(total) {
+  return total < 10 ? 0 : Math.max(2, Math.floor(total * 0.03));
+}
+
+/**
+ * Decide whether a scan is good enough to replace the baseline.
+ * A scan that is not complete never produces followers or unfollowers.
+ * @param {{ currentCount: number, expectedCount: number|null, previousCount: number, partial?: boolean, reachedEnd?: boolean }} params
  * @returns {{ isValid: boolean, qualityStatus: string, coverage: number|null, reason: string|null }}
  */
-export function evaluateScanQuality({ currentCount, expectedCount, previousCount = 0, partial = false }) {
+export function evaluateScanQuality({ currentCount, expectedCount, previousCount = 0, partial = false, reachedEnd = false }) {
   const hasExpected = Number.isFinite(expectedCount) && expectedCount >= 0;
   const coverage = hasExpected
-    ? (expectedCount === 0 ? (currentCount === 0 ? 1 : 1) : Number((currentCount / expectedCount).toFixed(3)))
+    ? (expectedCount === 0 ? 1 : Number((currentCount / expectedCount).toFixed(3)))
     : null;
+  const result = (qualityStatus, reason = null, isValid = true) => ({ isValid, qualityStatus, coverage, reason });
 
   if (hasExpected && expectedCount >= 10 && currentCount === 0) {
-    return {
-      isValid: false,
-      qualityStatus: 'failed',
-      coverage: 0,
-      reason: `No users extracted despite ${expectedCount.toLocaleString()} expected on profile.`
-    };
+    return { ...result('failed', `No users extracted despite ${expectedCount.toLocaleString()} expected on profile.`, false), coverage: 0 };
   }
 
   if (!partial && !hasExpected && previousCount > 100 && currentCount < previousCount * 0.25) {
-    return {
-      isValid: false,
-      qualityStatus: 'failed',
-      coverage: null,
-      reason: `Suspicious drop (${currentCount} vs ${previousCount} previously) with no profile count baseline.`
-    };
+    return result('failed', `Suspicious drop (${currentCount} vs ${previousCount} previously) with no profile count baseline.`, false);
   }
 
   if (partial) {
-    return {
-      isValid: true,
-      qualityStatus: 'partial',
-      coverage,
-      reason: 'Scan stopped before completion. Baseline preserved.'
-    };
+    return result('partial', 'Scan stopped before completion. Baseline preserved.');
   }
 
-  if (coverage === null) {
-    return {
-      isValid: true,
-      qualityStatus: 'complete',
-      coverage: null,
-      reason: null
-    };
+  // An empty result must not wipe a real list.
+  if (currentCount === 0 && previousCount > 3) {
+    return result('partial', 'The list came back empty. Baseline preserved.');
   }
 
-  // Strict SOTA Rule: When initial number is known, scan must match initial number!
-  if (currentCount >= expectedCount) {
-    return {
-      isValid: true,
-      qualityStatus: 'verified_complete',
-      coverage,
-      reason: null
-    };
+  if (hasExpected && currentCount >= expectedCount) {
+    return result('verified_complete');
   }
 
-  // Final scan numbers did not match initial expected count: strictly partial, must not update baseline stats
-  return {
-    isValid: true,
-    qualityStatus: 'partial',
-    coverage,
-    reason: `Scan count (${currentCount}) did not match initial expected number (${expectedCount}). Data and statistics preserved.`
-  };
+  if (!reachedEnd) {
+    return result('partial', 'The scan did not reach the end of the list. Baseline preserved.');
+  }
+
+  if (hasExpected) {
+    if (currentCount > 0 && expectedCount - currentCount <= shortfallAllowance(expectedCount)) {
+      return result('complete');
+    }
+    return result('partial', `Collected ${currentCount} of ${expectedCount} shown on the profile. Baseline preserved.`);
+  }
+
+  // No profile counter: accept a first baseline, or a small drop against the last one.
+  if (previousCount === 0 || previousCount - currentCount <= shortfallAllowance(previousCount)) {
+    return result('complete');
+  }
+  return result('partial', 'The profile counter is unknown and the list shrank too much. Baseline preserved.');
 }
 
 /**
@@ -245,6 +239,7 @@ export function computeScanDiff({
   now = Date.now(),
   scanId,
   partial = false,
+  reachedEnd = false,
   preSaveFilters = DEFAULT_PRE_SAVE_FILTERS,
   priorLossIds = new Set(),
   priorActiveUnfollowerMap = new Map(),
@@ -376,16 +371,12 @@ export function computeScanDiff({
     currentCount: currentIds.length,
     expectedCount,
     previousCount: previousListLength,
-    partial
+    partial,
+    reachedEnd
   });
 
   const hasExpected = Number.isFinite(expectedCount) && expectedCount >= 0;
-  // SOTA Completion Criteria: Only deemed complete and worthy of updating current stats
-  // when the initial number matches the final scan numbers (or when initial number was genuinely unknown).
-  const isCompleteAndWorthy =
-    hasExpected
-      ? currentIds.length >= expectedCount && !partial && quality.isValid
-      : !partial && quality.isValid;
+  const isCompleteAndWorthy = !partial && ['complete', 'verified_complete'].includes(quality.qualityStatus);
 
   if (scanType === 'followers') {
     const hadBaseline = Boolean(account?.lastFollowersCheck) || prevFollowersIds.length > 0;

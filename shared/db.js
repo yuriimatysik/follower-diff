@@ -215,15 +215,7 @@ export async function migrateLegacyStorageIfNeeded() {
     STORAGE_KEYS.legacyMigrated,
     'users',
     'userList',
-    'currentUser',
-    'autoScanEnabled',
-    'autoScanIntervalMinutes',
-    'autoScanNextRunAt',
-    'autoScanCooldownUntil',
-    'autoScanLastRunAt',
-    'autoScanLastCountProbeAt',
-    'autoScanLastProfileFollowerCount',
-    'autoScanLastError'
+    'currentUser'
   ]);
 
   if (legacy[STORAGE_KEYS.legacyMigrated]) {
@@ -369,29 +361,11 @@ export async function migrateLegacyStorageIfNeeded() {
     await txPromise(tx);
   }
 
-  // Preserve settings & clean up heavy legacy blob
-  const currentSettings = await getSettings();
-  const migratedSettings = {
-    ...currentSettings,
-    autoScanEnabled: typeof legacy.autoScanEnabled === 'boolean'
-      ? legacy.autoScanEnabled
-      : currentSettings.autoScanEnabled,
-    autoScanIntervalMinutes: Number(legacy.autoScanIntervalMinutes) || currentSettings.autoScanIntervalMinutes
-  };
-
+  // Clean up heavy legacy blob
   const normalizedCurrent = normalizeHandle(legacy.currentUser) || Array.from(allHandles)[0] || null;
   await chrome.storage.local.set({
     [STORAGE_KEYS.legacyMigrated]: true,
     [STORAGE_KEYS.currentUser]: normalizedCurrent,
-    [STORAGE_KEYS.settings]: migratedSettings,
-    [STORAGE_KEYS.autoScanMeta]: {
-      nextRunAt: legacy.autoScanNextRunAt || null,
-      cooldownUntil: legacy.autoScanCooldownUntil || null,
-      lastRunAt: legacy.autoScanLastRunAt || null,
-      lastCountProbeAt: legacy.autoScanLastCountProbeAt || null,
-      lastProfileFollowerCount: legacy.autoScanLastProfileFollowerCount ?? null,
-      lastError: legacy.autoScanLastError || null
-    },
     [STORAGE_KEYS.lastDbMutationAt]: Date.now()
   });
 
@@ -480,45 +454,6 @@ export async function deleteAccount(accountKey) {
 }
 
 /**
- * Save or update an in-progress scan checkpoint in IndexedDB.
- */
-export async function upsertCheckpoint(checkpoint) {
-  const db = await openDB();
-  const tx = db.transaction('checkpoints', 'readwrite');
-  tx.objectStore('checkpoints').put(checkpoint);
-  await txPromise(tx);
-}
-
-/**
- * Get latest checkpoint for an account (optionally matching scanType).
- * @param {string} accountKey
- * @param {string|null} scanType
- */
-export async function getLatestCheckpoint(accountKey, scanType = null) {
-  const key = normalizeHandle(accountKey);
-  if (!key) return null;
-  const db = await openDB();
-  const tx = db.transaction('checkpoints', 'readonly');
-  const items = await reqPromise(tx.objectStore('checkpoints').index('byAccount').getAll(IDBKeyRange.only(key)));
-  const filtered = (items || [])
-    .filter((item) => !scanType || item.scanType === scanType)
-    .sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
-  return filtered[0] || null;
-}
-
-/**
- * Remove a completed or discarded checkpoint.
- * @param {string} scanId
- */
-export async function deleteCheckpoint(scanId) {
-  if (!scanId) return;
-  const db = await openDB();
-  const tx = db.transaction('checkpoints', 'readwrite');
-  tx.objectStore('checkpoints').delete(scanId);
-  await txPromise(tx);
-}
-
-/**
  * Record a failed or probe-only snapshot entry cleanly into snapshots store.
  * @param {string} accountKey
  * @param {Object} snapshot
@@ -557,6 +492,7 @@ export async function commitScanResult({
   expectedSource = 'profile',
   scanSource = 'manual',
   partial = false,
+  reachedEnd = false,
   profileCounts = null,
   scanId = makeScanId(scanType),
   now = Date.now()
@@ -619,6 +555,7 @@ export async function commitScanResult({
     now,
     scanId,
     partial,
+    reachedEnd,
     preSaveFilters: settings.preSaveFilters,
     priorLossIds,
     priorActiveUnfollowerMap: new Map(Object.entries(account.activeUnfollowers || {})),
@@ -697,109 +634,6 @@ export async function toggleWhitelist(accountKey, targetId) {
   await txPromise(tx);
   await touchDbMutation();
   return added;
-}
-
-/**
- * Annotate an active unfollower with verified reason ('unfollowed', 'suspended', 'deactivated', 'renamed').
- */
-export async function updateUnfollowerReason(accountKey, targetId, reason, updatedProfile = null) {
-  const key = normalizeHandle(accountKey);
-  if (!key || !targetId) return;
-  const db = await openDB();
-  const tx = db.transaction(['accounts', 'profiles', 'events'], 'readwrite');
-  const accountStore = tx.objectStore('accounts');
-  const account = await reqPromise(accountStore.get(key));
-  if (!account) {
-    await txPromise(tx);
-    return;
-  }
-
-  if (account.activeUnfollowers?.[targetId]) {
-    account.activeUnfollowers[targetId] = {
-      ...account.activeUnfollowers[targetId],
-      unfollowReason: reason,
-      checkedAt: Date.now()
-    };
-    accountStore.put(account);
-  }
-
-  if (updatedProfile) {
-    const profileStore = tx.objectStore('profiles');
-    const existing = await reqPromise(profileStore.get(targetId));
-    const { profile } = reconcileUserProfile(existing, updatedProfile, Date.now());
-    if (reason === 'suspended') profile.suspended = true;
-    profileStore.put(profile);
-  }
-
-  if (reason === 'suspended' || reason === 'deactivated') {
-    const now = Date.now();
-    tx.objectStore('events').put({
-      eventId: `${key}:${now}:${targetId}:${reason}`,
-      accountKey: key,
-      targetId,
-      type: reason,
-      at: now,
-      scanId: 'probe',
-      scanType: 'unfollower_audit',
-      source: 'manual'
-    });
-  }
-
-  await txPromise(tx);
-  await touchDbMutation();
-}
-
-/**
- * Store passive session capture items (profile, thread, search, bookmarks, feed) after applying pre-save filters.
- */
-export async function savePassiveCaptures(accountKey, scope, items = []) {
-  const key = normalizeHandle(accountKey);
-  if (!key || !items.length) return { saved: 0, filtered: 0 };
-
-  const settings = await getSettings();
-  const db = await openDB();
-  const account = (await getAccount(key)) || createEmptyAccountRecord(key);
-  const whitelistSet = new Set(account.whitelistIds || []);
-
-  const tx = db.transaction(['captures', 'profiles'], 'readwrite');
-  const captureStore = tx.objectStore('captures');
-  const profileStore = tx.objectStore('profiles');
-
-  let saved = 0;
-  let filtered = 0;
-  const now = Date.now();
-
-  for (const item of items) {
-    if (item.author) {
-      const { pass } = evaluatePreSaveFilter(item.author, settings.preSaveFilters, whitelistSet);
-      if (!pass) {
-        filtered++;
-        continue;
-      }
-      const authorId = makeCanonicalId(item.author);
-      if (authorId) {
-        const existing = await reqPromise(profileStore.get(authorId));
-        const { profile } = reconcileUserProfile(existing, item.author, now);
-        profileStore.put(profile);
-      }
-    }
-
-    const captureId = item.captureId || `${key}:${scope}:${item.tweetId || makeCanonicalId(item.author) || Math.random().toString(36).slice(2)}`;
-    captureStore.put({
-      ...item,
-      captureId,
-      accountKey: key,
-      scope,
-      capturedAt: item.capturedAt || now
-    });
-    saved++;
-  }
-
-  await txPromise(tx);
-  if (saved > 0) {
-    await touchDbMutation();
-  }
-  return { saved, filtered };
 }
 
 /**
