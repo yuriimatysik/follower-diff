@@ -13,6 +13,8 @@ A fork of [Sterlites/X-Tracker](https://github.com/Sterlites/X-Tracker) (MIT), b
 5. Натисни **Load unpacked** і вибери розпаковану папку з `manifest.json`.
 6. Закріпи іконку **Follower Diff** і онови відкриті вкладки x.com.
 
+**Оновлення:** спершу **Export** → **Full archive backup**. Потім заміни файли в тій самій папці і натисни **Reload** у `chrome://extensions`. Інша папка означає порожню історію.
+
 ## Як користуватися
 
 1. Увійди в x.com. Натисни іконку, справа відкриється панель.
