@@ -1045,6 +1045,7 @@ test('scraper accepts REST Following users and ignores rate-limit reset on HTTP 
   assert.equal(finMsg.users.length, 1);
   assert.equal(finMsg.users[0].username, 'follow_one');
   assert.equal(finMsg.users[0].restId, '9007199254740993');
+  assert.equal(finMsg.reachedEnd, true, 'REST cursor 0 marks the end of the list');
 
   docObj.body.querySelector = (selector) => selector.includes('emptyState')
     ? { innerText: 'No people to show' }
@@ -1210,4 +1211,6 @@ test('a scan that reached the end tolerates a small shortfall and still reports 
   assert.equal(run(60, null, true).snapshot.delta.lost.length, 0);
   assert.equal(run(98, null, true).snapshot.delta.lost.length, 2);
   assert.equal(run(0, null, true).account.followerIds.length, 100);
+  // A confirmed empty list with a zero counter is a real drop to zero.
+  assert.equal(run(0, 0, true).snapshot.delta.lost.length, 100);
 });

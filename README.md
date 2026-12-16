@@ -27,9 +27,11 @@ Download the zip from Releases, unzip it, open `chrome://extensions`, turn on **
 ## When a scan says "partial"
 
 A partial scan never changes your saved list, so it cannot create false unfollowers.
-A scan counts as complete when it collects the number on your profile, or reaches the end of the list and misses at most 3% (at least 2 accounts).
+A scan counts as complete when it collects the number on your profile, or X marks the end of the list and the scan misses at most 3% (at least 2 accounts).
 The counter often includes accounts that the list does not return. The 3% limit is a guess and was not tuned on live data.
 Inside that limit, an account the scroll missed can show up as an unfollower.
+
+If every scan says partial, the end-of-list mark that the code expects may differ on live X. Open an issue with the log from the **Logs** tab.
 
 ## Privacy and risk
 

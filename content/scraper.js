@@ -67,6 +67,7 @@
     gqlProfileCounts: null,
     gqlViewer: null,
     gqlBottomCursor: null,
+    listEnded: false, // true only when the latest list response says there is no next page
     gqlPayloadsReceived: 0,
     rateLimitResetAtMs: 0,
     rateLimitRemaining: null,
@@ -212,6 +213,7 @@
     });
 
     if (tel.kind === 'http_error' || (Number.isFinite(tel.status) && tel.status >= 400)) {
+      if (state.listOperations?.includes(tel.op)) state.listEnded = false;
       queueLog('warn', 'main.http_error', `${tel.op} HTTP ${tel.status}`, tel, { source: 'main' });
     } else if (tel.kind === 'gql_unmatched' && state.running && prev.count === 0) {
       queueLog('debug', 'main.gql_unmatched', `Observed unmatched op ${tel.op}`, {
@@ -259,7 +261,11 @@
       return;
     }
 
-    if (!envelope.json) return;
+    if (!envelope.json) {
+      // A failed or unreadable list response means the end was not seen.
+      if (state.listOperations?.includes(envelope.op)) state.listEnded = false;
+      return;
+    }
 
     if (envelope.op === 'Viewer') {
       const extracted = parser.extractTimelinePayload(envelope.json);
@@ -303,6 +309,10 @@
       if (state.listOperations && !state.listOperations.includes(envelope.op)) return;
       const extracted = parser.extractTimelinePayload(envelope.json, { restUserList });
       state.gqlPayloadsReceived++;
+      // X marks the last page with an empty page or a "0|" cursor; the REST list with cursor 0.
+      state.listEnded = envelope.json.errors
+        ? false
+        : extracted.users.length === 0 || (restUserList ? !extracted.bottomCursor : Boolean(extracted.bottomCursor?.startsWith('0|')));
       if (extracted.bottomCursor) {
         state.gqlBottomCursor = extracted.bottomCursor;
       }
@@ -837,7 +847,7 @@
       throw new Error(`X rate-limited the ${label} list. Wait before retrying.`);
     }
     if (listRequests.some((request) => request?.responseError)) {
-      throw new Error(`X returned the ${label} response, but Follower Diff could not read it. Export a diagnostic report from Captures & Logs.`);
+      throw new Error(`X returned the ${label} response, but Follower Diff could not read it. Export a diagnostic report from the Logs tab.`);
     }
     throw new Error(`X did not load the ${label} list in time. Open this account’s ${label} list on X while signed in and check whether the accounts appear.`);
   }
@@ -857,6 +867,7 @@
     state.gqlUsers.clear();
     state.gqlPayloadsReceived = 0;
     state.gqlBottomCursor = null;
+    state.listEnded = false;
     state.rateLimitResetAtMs = 0;
 
     const hud = globalThis.__XTrackerHud;
@@ -1214,7 +1225,7 @@
       const reachedLimit = stopReason === 'max_time' || stopReason === 'max_scrolls';
       // Short lists are judged by the diff engine, which needs to know if the end was reached.
       const isPartial = wasManualStop || reachedLimit;
-      const reachedEnd = confirmedEmpty || ['expected_matched', 'bottom_stalled', 'empty_list_confirmed'].includes(stopReason);
+      const reachedEnd = confirmedEmpty || state.listEnded;
 
       const finalResponse = await safeSendMessage({
         action: 'scanFinalize',

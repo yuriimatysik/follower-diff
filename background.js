@@ -382,7 +382,12 @@ async function acquireScanTab(initialUrl, tabPlacement = 'dedicated') {
 
   const [prevActive] = await chrome.tabs.query({ active: true, currentWindow: true }).catch(() => []);
   const created = await chrome.tabs.create({ url: initialUrl, active: true });
-  await waitForInitialTabComplete(created.id, SCAN_PAGE_TIMEOUT_MS);
+  try {
+    await waitForInitialTabComplete(created.id, SCAN_PAGE_TIMEOUT_MS);
+  } catch (error) {
+    await chrome.tabs.remove(created.id).catch(() => {});
+    throw error;
+  }
   return {
     tabId: created.id,
     dedicatedTab: true,
@@ -494,6 +499,7 @@ async function openScanList(tabId, listUrl) {
 }
 
 let scanStarting = false;
+let scanGeneration = 0; // Reset bumps it, so a start that is still running gives up.
 
 // The session check and the session write are not atomic, so lock the whole start.
 async function startScan(options) {
@@ -528,6 +534,10 @@ async function startScanUnlocked({
 
   const settings = await getSettings();
   const scanId = makeScanId(scope.id);
+  const generation = scanGeneration;
+  const throwIfReset = () => {
+    if (generation !== scanGeneration) throw new Error('Scan reset.');
+  };
 
   // A foreground tab: Chrome throttles background tabs and X stops loading the list.
   const tabPlacement = 'dedicated';
@@ -577,6 +587,7 @@ async function startScanUnlocked({
 
     if (!profileCounts) {
       tabInfo = await acquireScanTab(profileUrl, tabPlacement);
+      throwIfReset();
       await setSessionScan({
         scanId,
         username: cleanUser,
@@ -626,6 +637,7 @@ async function startScanUnlocked({
 
     await ensureContentScripts(tabInfo.tabId);
 
+    throwIfReset();
     await setSessionScan({
       scanId,
       username: cleanUser,
@@ -674,8 +686,13 @@ async function startScanUnlocked({
 
     return { status: 'scanning', scanId, tabId: tabInfo.tabId };
   } catch (error) {
+    if (generation !== scanGeneration) {
+      await releaseDedicatedTab(tabInfo);
+      return { status: 'error', message: 'Scan reset.' };
+    }
+    // The session may not hold the tab id yet, so take it from the tab we opened.
     const active = await getSessionScan();
-    await releaseScanResources(active || tabInfo);
+    await releaseScanResources({ ...active, ...tabInfo });
     await appendDiagnosticSnapshot(cleanUser, {
       scanId,
       type: scope.id,
@@ -708,6 +725,7 @@ async function controlActiveScan(actionName, nextPhase) {
 }
 
 async function forceResetScan() {
+  scanGeneration++;
   const active = await getSessionScan();
   if (active?.tabId) {
     await chrome.tabs.sendMessage(active.tabId, { action: 'stopScan' }).catch(() => {});

@@ -153,7 +153,7 @@ export function evaluateScanQuality({ currentCount, expectedCount, previousCount
   }
 
   // An empty result must not wipe a real list.
-  if (currentCount === 0 && previousCount > 3) {
+  if (currentCount === 0 && previousCount > 3 && !(expectedCount === 0 && reachedEnd)) {
     return result('partial', 'The list came back empty. Baseline preserved.');
   }
 
